@@ -363,7 +363,7 @@ function clampCurrentLayoutToViewport() {
   }
 
   if (patches.length > 0) store.moveBookmarks(patches)
-  if (widgetChanged || patches.length > 0 || addChanged) void store.save()
+  if (widgetChanged || patches.length > 0 || addChanged) void store.save().catch(() => undefined)
 }
 
 function updateViewportSize() {
@@ -654,7 +654,7 @@ function onPointerUp() {
     commitIconPatches(plan.patches)
   }
 
-  void store.save()
+  void store.save().catch(() => undefined)
   resetDrag()
 }
 

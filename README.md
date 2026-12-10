@@ -4,6 +4,12 @@
 
 A customizable new tab page for Chrome and Microsoft Edge.
 
+## Backup and restore
+
+Open **Settings → Config** to export or import a JSON backup of settings, desktop shortcuts, notes, and Read Later. Wallpapers are excluded, and importing keeps your current wallpaper.
+
+Read Later imports merge by URL, keep existing entries, and report entries that cannot fit within the 50-item limit. Older configuration files remain supported and leave Read Later unchanged.
+
 ## Install
 
 ### 1. Download and extract mtab

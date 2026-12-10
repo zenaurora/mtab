@@ -1,22 +1,35 @@
 <script setup lang="ts">
-import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
+import { ref, watch, computed, defineAsyncComponent, onMounted, onUnmounted } from 'vue'
 import { useSettingsStore } from './stores/settings'
 import WallpaperBg from './components/WallpaperBg.vue'
 import DesktopCanvas from './components/DesktopCanvas.vue'
 import BrowserBookmarkBar from './components/BrowserBookmarkBar.vue'
 import SearchHistorySidebar from './components/SearchHistorySidebar.vue'
-import SettingsPanel from './components/settings/SettingsPanel.vue'
 import { THEMES, themeClassFor } from './themes'
 
 const store = useSettingsStore()
+const SettingsPanel = defineAsyncComponent(() => import('./components/settings/SettingsPanel.vue'))
 const showSettings = ref(false)
 const loaded = ref(false)
 
 onMounted(async () => {
-  await store.load()
-  loaded.value = true
+  try {
+    await store.load()
+  } catch (error) {
+    console.warn('[settings] Startup save failed:', error)
+  } finally {
+    loaded.value = true
+  }
   window.addEventListener('keydown', onWindowKeydown)
 })
+
+async function retrySaving() {
+  try {
+    await store.save()
+  } catch {
+    // The persistence status keeps the retry notice visible.
+  }
+}
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onWindowKeydown)
@@ -91,6 +104,11 @@ watch(
     <!-- Chrome search history -->
     <SearchHistorySidebar />
 
+    <div v-if="store.saveStatus === 'error'" class="save-notice" role="alert">
+      <span>设置尚未保存，请重试。</span>
+      <button @click="retrySaving">重试保存</button>
+    </div>
+
     <!-- Settings toggle button -->
     <button
       class="settings-toggle"
@@ -137,6 +155,23 @@ watch(
   width: 100%;
   min-height: 100dvh;
   position: relative;
+}
+
+.save-notice {
+  position: fixed;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: 12px;
 }
 
 .settings-toggle {

@@ -53,9 +53,10 @@ async function loadDesktopCanvasSetup() {
 
 test('Add icon previews its snapped position like a regular dragged icon', async () => {
   const canvas = await loadDesktopCanvasSetup()
-  const target = { gridX: 3, gridY: 8 }
   const addButtonId = '__add_btn__'
 
+  canvas.store.data.bookmarks = []
+  canvas.store.data.widgets = []
   canvas.store.data.addButtonGridX = 10
   canvas.store.data.addButtonGridY = 8
   canvas.dragKind.value = 'icon'
@@ -63,9 +64,31 @@ test('Add icon previews its snapped position like a regular dragged icon', async
   canvas.dragStartGridX.value = 10
   canvas.dragStartGridY.value = 8
 
-  canvas.updatePreviewPositions(target.gridX, target.gridY)
+  for (const gridY of [0, 8, 9]) {
+    for (const gridX of [1, 3, 10, 15]) {
+      canvas.updatePreviewPositions(gridX, gridY)
+      assert.deepEqual(canvas.previewPositions[addButtonId], { gridX, gridY })
+    }
+  }
+})
 
-  assert.deepEqual(canvas.previewPositions[addButtonId], target)
+test('committed widget positions suppress transform transitions until two animation frames', async () => {
+  const canvas = await loadDesktopCanvasSetup()
+  const source = await readFile(new URL('../src/components/DesktopCanvas.vue', import.meta.url), 'utf8')
+  const [, rule] = /\.canvas-item\.instant-move\s*\{([^}]+)\}/.exec(source)
+  assert.match(rule, /transition:\s*opacity/)
+  assert.doesNotMatch(rule, /transform/)
+  const frames = []
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback)
+
+  for (const { id } of canvas.store.data.widgets) {
+    canvas.markInstantMove(id)
+    assert.equal(canvas.itemClass(id)['instant-move'], true)
+    frames.shift()()
+    assert.equal(canvas.itemClass(id)['instant-move'], true)
+    frames.shift()()
+    assert.equal(canvas.itemClass(id)['instant-move'], false)
+  }
 })
 
 test('Add icon animates out of the way when another icon is dragged onto it', async () => {

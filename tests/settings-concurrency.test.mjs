@@ -7,6 +7,8 @@ test('two open tabs keep unrelated setting changes and save notes before navigat
   const stored = {}
   const listeners = []
   let onMessage
+  let writes = 0
+  let failWrites = false
   globalThis.chrome = {
     storage: {
       local: {
@@ -16,6 +18,8 @@ test('two open tabs keep unrelated setting changes and save notes before navigat
             .map((key) => [key, structuredClone(stored[key])]),
         ),
         set: async (values) => {
+          if (failWrites) throw new Error('Disk full')
+          writes++
           const changes = Object.fromEntries(Object.entries(values).map(([key, value]) => [
             key,
             { oldValue: structuredClone(stored[key]), newValue: structuredClone(value) },
@@ -34,9 +38,10 @@ test('two open tabs keep unrelated setting changes and save notes before navigat
     contextMenus: { onClicked: { addListener() {} } },
   }
   let navigatedTo = ''
+  let expectedNotes = ''
   globalThis.window = { location: {
     set href(url) {
-      assert.equal(stored.mtab_settings.notesContent, 'typed just before click')
+      assert.equal(stored.mtab_settings.notesContent, expectedNotes)
       navigatedTo = url
     },
   } }
@@ -69,6 +74,40 @@ test('two open tabs keep unrelated setting changes and save notes before navigat
     assert.equal(first.data.value.notesContent, 'hello')
     assert.equal(second.data.value.theme, 'dark')
 
+    const noOpSave = first.save()
+    await chrome.storage.local.set({
+      mtab_settings: { ...structuredClone(stored.mtab_settings), notesContent: 'remote update during save' },
+      mtab_settings_revision: stored.mtab_settings_revision + 1,
+    })
+    await noOpSave
+    assert.equal(first.data.value.notesContent, 'remote update during save')
+
+    const previousWrites = writes
+    first.data.value.bookmarks[0].name = 'A2'
+    first.data.value.bookmarks[1].name = 'B2'
+    first.data.value.notesContent = 'one complete action'
+    await first.save()
+    assert.equal(writes - previousWrites, 1)
+    assert.equal(first.saveStatus.value, 'idle')
+
+    failWrites = true
+    const warnBeforeFailure = console.warn
+    console.warn = () => {}
+    try {
+      first.data.value.notesContent = 'kept after failure'
+      await assert.rejects(first.save(), /Disk full/)
+      assert.equal(first.saveStatus.value, 'error')
+      assert.equal(first.data.value.notesContent, 'kept after failure')
+    } finally {
+      console.warn = warnBeforeFailure
+      failWrites = false
+    }
+    second.data.value.theme = 'sepia'
+    await Promise.all([second.save(), first.save()])
+    assert.equal(stored.mtab_settings.notesContent, 'kept after failure')
+    assert.equal(stored.mtab_settings.theme, 'sepia')
+    assert.equal(first.saveStatus.value, 'idle')
+
     const { mergeChanges } = await server.ssrLoadModule('/src/settings/mergeChanges.ts')
     assert.deepEqual(
       mergeChanges(
@@ -89,13 +128,61 @@ test('two open tabs keep unrelated setting changes and save notes before navigat
     } finally {
       console.warn = originalWarn
     }
-    store.setNotesContent('typed just before click')
-    await navigateAfterSavingSettings('https://example.com/')
-    assert.equal(stored.mtab_settings.notesContent, 'typed just before click')
-    assert.equal(navigatedTo, 'https://example.com/')
+    for (const content of ['typed just before click', '第 2 行\n第 3 行', '', 'A'.repeat(2048)]) {
+      const destination = `https://example.com/${content.length}`
+      expectedNotes = content
+      store.setNotesContent(content)
+      await navigateAfterSavingSettings(destination)
+      assert.equal(stored.mtab_settings.notesContent, content)
+      assert.equal(navigatedTo, destination)
+    }
   } finally {
     await server.close()
     delete globalThis.chrome
     delete globalThis.window
+  }
+})
+
+test('settings save falls back to local merge when the background response is unavailable', async () => {
+  const stored = {}
+  const listeners = []
+  globalThis.chrome = {
+    storage: {
+      local: {
+        get: async (keys) => Object.fromEntries(
+          (Array.isArray(keys) ? keys : [keys])
+            .filter((key) => key in stored)
+            .map((key) => [key, structuredClone(stored[key])]),
+        ),
+        set: async (values) => {
+          Object.assign(stored, structuredClone(values))
+          const changes = Object.fromEntries(Object.entries(values).map(([key, value]) => [
+            key,
+            { oldValue: undefined, newValue: structuredClone(value) },
+          ]))
+          for (const listener of listeners) listener(changes, 'local')
+        },
+      },
+      onChanged: { addListener: (listener) => listeners.push(listener) },
+    },
+    runtime: {
+      sendMessage: async () => ({ ok: false, reason: 'unavailable' }),
+    },
+  }
+  const server = await createServer({
+    appType: 'custom',
+    server: { hmr: false, middlewareMode: true, ws: false },
+  })
+  try {
+    const { useSettingsStorage } = await server.ssrLoadModule('/src/composables/useSettingsStorage.ts')
+    const state = useSettingsStorage({ theme: 'light', gridX: 0 }, (value) => value)
+    await state.load()
+    state.data.value.gridX = 3
+    await state.save()
+    assert.equal(stored.mtab_settings.gridX, 3)
+    assert.equal(stored.mtab_settings_revision, 1)
+  } finally {
+    await server.close()
+    delete globalThis.chrome
   }
 })

@@ -44,17 +44,16 @@ test('preloaded nested bookmark folders render their children recursively', asyn
     const { default: BookmarkFolderMenu } = await server.ssrLoadModule(
       '/src/components/BookmarkFolderMenu.vue',
     )
-    const items = [{
-      id: 'folder',
-      title: 'Nested folder',
-      childrenLoaded: true,
-      children: [{ id: 'link', title: 'Nested bookmark', url: 'https://example.com' }],
-    }]
-    const app = createSSRApp({ render: () => h(BookmarkFolderMenu, { items }) })
-
-    const html = await renderToString(app)
-
-    assert.match(html, /Nested bookmark/)
+    for (let depth = 1; depth <= 6; depth++) {
+      let items = [{ id: 'link', title: 'Nested bookmark', url: 'https://example.com' }]
+      for (let level = depth; level > 0; level--) {
+        items = [{ id: `folder-${level}`, title: `Folder at level ${level}`, childrenLoaded: true, children: items }]
+      }
+      const app = createSSRApp({ render: () => h(BookmarkFolderMenu, { items }) })
+      const html = await renderToString(app)
+      assert.match(html, /Nested bookmark/)
+      for (let level = 1; level <= depth; level++) assert.ok(html.includes(`Folder at level ${level}`))
+    }
   } finally {
     await server.close()
   }
@@ -70,19 +69,21 @@ test('clicking a nested folder explicitly toggles its open state', async () => {
     const { default: BookmarkFolderMenu } = await server.ssrLoadModule(
       '/src/components/BookmarkFolderMenu.vue',
     )
-    const item = { id: 'folder', title: 'Nested folder', children: [] }
+    const items = ['first', 'second', 'third'].map((id) => ({ id, title: id, children: [] }))
     const app = createApp({})
     app.provide(Symbol.for('v-scx'), { modules: new Set() })
     const setup = app.runWithContext(() => BookmarkFolderMenu.setup(
-      { items: [item] },
+      { items },
       { expose() {}, emit() {} },
     ))
 
-    assert.equal(typeof setup.toggleFolder, 'function')
-    setup.toggleFolder(item)
-    assert.equal(setup.openFolderId.value, item.id)
-    setup.toggleFolder(item)
-    assert.equal(setup.openFolderId.value, null)
+    let open = null
+    for (const index of [0, 1, 1, 2, 0, 2, 2, 0, 0]) {
+      const item = items[index]
+      setup.toggleFolder(item)
+      open = open === item.id ? null : item.id
+      assert.equal(setup.openFolderId.value, open)
+    }
   } finally {
     await server.close()
   }

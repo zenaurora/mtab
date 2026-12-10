@@ -2,20 +2,17 @@ import type { Bookmark, SearchEngine, Settings, Widget, WidgetType } from '../ty
 import { THEME_IDS } from '../themes'
 import { ICON_AREA_MAX_INSET_PERCENT } from '../layout/iconArea'
 import { SUPPORTED_CURRENCY_CODES } from '../exchange/exchangeRate'
+import { WIDGET_SIZES } from '../settings/schema'
 
-const WIDGET_TYPES = new Set<WidgetType>([
-  'clock',
-  'date',
-  'notes',
-  'bookmarks',
-  'currency',
-  'read-later',
-])
+const WIDGET_TYPES = new Set(Object.keys(WIDGET_SIZES) as WidgetType[])
 const SEARCH_POSITIONS = new Set<Settings['searchBar']['verticalPosition']>(['top', 'center', 'bottom'])
 const CURRENCY_INPUT_SIDES = new Set<Settings['currencyConverter']['inputSide']>(['base', 'quote'])
 
 export function parseImportedConfig(input: unknown, current: Settings): Settings {
   const config = expectRecord(input, 'Config')
+  if (config.schemaVersion !== undefined && config.schemaVersion !== 1) {
+    throw new Error('Unsupported backup format. Please update MTab before importing this file.')
+  }
   const raw = expectRecord(config.settings, 'Config settings')
   const next = cloneSettings(current)
 

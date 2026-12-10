@@ -55,6 +55,7 @@ export interface ReadLaterItem {
   url: string
   iconUrl?: string
   savedAt: string
+  category?: string
 }
 
 export interface OpenTabCandidate {
@@ -141,6 +142,8 @@ export interface Settings {
 
 // Export/import config structure
 export interface MTabConfig {
+  schemaVersion?: 1
   exportedAt: string
   settings: Settings
+  readLater?: ReadLaterItem[]
 }

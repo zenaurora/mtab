@@ -1,5 +1,14 @@
 import type { OpenTabCandidate, ReadLaterItem } from './types'
-import { mergeReadLaterItems, READ_LATER_STORAGE_KEY } from './readLater/model'
+import {
+  applyReadLaterChange,
+  decodeReadLaterChange,
+  decodeReadLaterItems,
+  importReadLaterItems,
+  isReadableUrl,
+  mergeReadLaterItems,
+  normalizeReadLaterCategory,
+  READ_LATER_STORAGE_KEY,
+} from './readLater/model'
 import { mergeChanges } from './settings/mergeChanges'
 import { SETTINGS_KEY, SETTINGS_REVISION_KEY } from './settings/storage'
 import type { Settings } from './types'
@@ -13,73 +22,42 @@ function queueMutation<T>(mutate: () => Promise<T>): Promise<T> {
   return result
 }
 
-function isReadableUrl(url: string | undefined): url is string {
-  if (!url) return false
-  try {
-    const protocol = new URL(url).protocol
-    return protocol === 'http:' || protocol === 'https:'
-  } catch {
-    return false
-  }
-}
-
 async function readItems(): Promise<ReadLaterItem[]> {
   const result = await chrome.storage.local.get(READ_LATER_STORAGE_KEY)
-  return Array.isArray(result[READ_LATER_STORAGE_KEY])
-    ? result[READ_LATER_STORAGE_KEY] as ReadLaterItem[]
-    : []
+  if (result[READ_LATER_STORAGE_KEY] === undefined) return []
+  const items = decodeReadLaterItems(result[READ_LATER_STORAGE_KEY])
+  if (!items) throw new Error('Invalid stored Read Later list')
+  return items
 }
 
-function toReadLaterItem(tab: chrome.tabs.Tab, existing?: ReadLaterItem): ReadLaterItem | undefined {
-  if (!isReadableUrl(tab.url)) return undefined
-  return {
-    id: existing?.id ?? crypto.randomUUID(),
-    title: tab.title?.trim() || new URL(tab.url).hostname,
-    url: tab.url,
-    savedAt: new Date().toISOString(),
-    ...(tab.favIconUrl ? { iconUrl: tab.favIconUrl } : {}),
-  }
-}
-
-async function saveTabs(tabs: chrome.tabs.Tab[]): Promise<ReadLaterItem[]> {
+async function saveTabs(tabs: chrome.tabs.Tab[], category?: string): Promise<ReadLaterItem[]> {
   return queueMutation(async () => {
     const items = await readItems()
     const selected: ReadLaterItem[] = []
     const selectedUrls = new Set<string>()
+    const savedAt = new Date().toISOString()
     for (const tab of tabs) {
-      const existing = isReadableUrl(tab.url)
-        ? items.find((item) => item.url === tab.url)
-        : undefined
-      const item = toReadLaterItem(tab, existing)
-      if (item && !selectedUrls.has(item.url)) {
-        selectedUrls.add(item.url)
-        selected.push(item)
-      }
+      if (!isReadableUrl(tab.url)) continue
+      const url = new URL(tab.url).href
+      if (selectedUrls.has(url)) continue
+      selectedUrls.add(url)
+      const existing = items.find((item) => new URL(item.url).href === url)
+      const name = category || existing?.category
+      const iconUrl = tab.favIconUrl || existing?.iconUrl
+      selected.push({
+        id: existing?.id ?? crypto.randomUUID(),
+        title: existing?.title || tab.title?.trim() || new URL(url).hostname,
+        url: existing?.url ?? url,
+        savedAt,
+        ...(iconUrl ? { iconUrl } : {}),
+        ...(name ? { category: name } : {}),
+      })
     }
     if (selected.length === 0) return []
     await chrome.storage.local.set({
       [READ_LATER_STORAGE_KEY]: mergeReadLaterItems(selected, items),
     })
     return selected
-  })
-}
-
-async function removeItem(id: string): Promise<{ item?: ReadLaterItem; items: ReadLaterItem[] }> {
-  return queueMutation(async () => {
-    const items = await readItems()
-    const item = items.find((entry) => entry.id === id)
-    if (!item) return { items }
-    const remaining = items.filter((entry) => entry.id !== id)
-    await chrome.storage.local.set({ [READ_LATER_STORAGE_KEY]: remaining })
-    return { item, items: remaining }
-  })
-}
-
-async function restoreItem(item: ReadLaterItem): Promise<ReadLaterItem[]> {
-  return queueMutation(async () => {
-    const items = mergeReadLaterItems([item], await readItems())
-    await chrome.storage.local.set({ [READ_LATER_STORAGE_KEY]: items })
-    return items
   })
 }
 
@@ -143,12 +121,49 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
     url: targetUrl,
     title: info.linkUrl ? info.selectionText || targetUrl : tab.title,
     favIconUrl: info.linkUrl ? undefined : tab.favIconUrl,
-  }).then((item) => showBadge(tab.id, Boolean(item)))
+  }).then((item) => showBadge(tab.id, Boolean(item)), () => showBadge(tab.id, false))
 })
 
 chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
   if (!message || typeof message !== 'object') return false
-  const request = message as { type?: string; tabIds?: unknown; id?: unknown; item?: unknown; before?: unknown; after?: unknown }
+  const request = message as {
+    type?: string
+    tabIds?: unknown
+    category?: unknown
+    change?: unknown
+    items?: unknown
+    before?: unknown
+    after?: unknown
+  }
+  if (request.type === 'read-later:change') {
+    const change = decodeReadLaterChange(request.change)
+    if (!change) {
+      sendResponse({ ok: false, reason: 'invalid' })
+      return false
+    }
+    void queueMutation(async () => {
+      const items = await readItems()
+      const result = applyReadLaterChange(items, change)
+      if (!result.ok) return result
+      if (result.items !== items) await chrome.storage.local.set({ [READ_LATER_STORAGE_KEY]: result.items })
+      return { ok: true, item: result.item }
+    }).then(sendResponse).catch(() => sendResponse({ ok: false, reason: 'unavailable' }))
+    return true
+  }
+  if (request.type === 'read-later:import') {
+    const incoming = decodeReadLaterItems(request.items)
+    if (!incoming) {
+      sendResponse({ ok: false, reason: 'invalid' })
+      return false
+    }
+    void queueMutation(async () => {
+      const result = importReadLaterItems(incoming, await readItems())
+      if (result.added) await chrome.storage.local.set({ [READ_LATER_STORAGE_KEY]: result.items })
+      return result
+    }).then((result) => sendResponse({ ok: true, ...result }))
+      .catch(() => sendResponse({ ok: false, reason: 'unavailable' }))
+    return true
+  }
   if (request.type === 'settings:merge' && isRecord(request.before) && isRecord(request.after)) {
     void mergeSettings(request.before as unknown as Settings, request.after as unknown as Settings)
       .then((result) => sendResponse({ ok: true, ...result }))
@@ -161,22 +176,15 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
       .catch(() => sendResponse({ ok: false, reason: 'unavailable' }))
     return true
   }
-  if (request.type === 'read-later:remove' && typeof request.id === 'string') {
-    void removeItem(request.id)
-      .then(({ item, items }) => sendResponse({ ok: Boolean(item), item, items }))
-      .catch(() => sendResponse({ ok: false, reason: 'unavailable' }))
-    return true
-  }
-  if (request.type === 'read-later:restore' && isReadLaterItem(request.item)) {
-    void restoreItem(request.item)
-      .then((items) => sendResponse({ ok: true, items }))
-      .catch(() => sendResponse({ ok: false, reason: 'unavailable' }))
-    return true
-  }
   if (request.type !== 'read-later:add-tabs' || !Array.isArray(request.tabIds)) return false
+  const category = normalizeReadLaterCategory(request.category ?? '')
+  if (category === undefined) {
+    sendResponse({ ok: false, reason: 'invalid' })
+    return false
+  }
   const tabIds = request.tabIds.filter((id): id is number => Number.isInteger(id))
   void chrome.tabs.query({ currentWindow: true })
-    .then((tabs) => saveTabs(tabs.filter((tab) => tab.id !== undefined && tabIds.includes(tab.id))))
+    .then((tabs) => saveTabs(tabs.filter((tab) => tab.id !== undefined && tabIds.includes(tab.id)), category))
     .then((items) => sendResponse(items.length
       ? { ok: true, items }
       : { ok: false, reason: 'no-page' }))
@@ -186,15 +194,4 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-function isReadLaterItem(value: unknown): value is ReadLaterItem {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const item = value as Record<string, unknown>
-  return typeof item.id === 'string' &&
-    typeof item.title === 'string' &&
-    typeof item.url === 'string' &&
-    isReadableUrl(item.url) &&
-    typeof item.savedAt === 'string' &&
-    (item.iconUrl === undefined || typeof item.iconUrl === 'string')
 }

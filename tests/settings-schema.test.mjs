@@ -7,10 +7,15 @@ test('settings use the current canonical schema only', async () => {
   setActivePinia(createPinia())
   let readKey = ''
   let writtenSettings = ''
+  let installedSettings = {
+    searchBarWidth: 50,
+    widgets: [],
+    bookmarks: [{ id: 'old-custom', url: 'https://reading.example/', gridX: 0, gridY: 0 }],
+  }
   globalThis.localStorage = {
     getItem(key) {
       readKey = key
-      return JSON.stringify({ searchBarWidth: 50, widgets: [], bookmarks: [] })
+      return JSON.stringify(installedSettings)
     },
     setItem(_key, value) {
       writtenSettings = value
@@ -56,6 +61,7 @@ test('settings use the current canonical schema only', async () => {
     assert.equal('wallpaperBase64' in config.settings, false)
     assert.equal('defaultBookmarkSeedVersion' in config.settings, false)
     assert.equal(config.settings.widgets.some((widget) => widget.type === 'search'), false)
+    assert.equal(config.settings.bookmarks.some(({ id }) => id === 'old-custom'), false)
     assert.equal(
       config.settings.bookmarks.some((bookmark) => 'gridW' in bookmark || 'gridH' in bookmark),
       false,
@@ -75,6 +81,21 @@ test('settings use the current canonical schema only', async () => {
     const invalid = structuredClone(updated)
     invalid.settings.bookmarks[0].gridX = -1
     assert.throws(() => store.importConfig(invalid), /greater than or equal to 0/)
+
+    const recoveredBookmarks = config.settings.bookmarks
+    console.warn = () => {}
+    try {
+      for (const bookmarks of [undefined, null, { url: 'https://reading.example/' }, [null]]) {
+        installedSettings = { ...config.settings, bookmarks }
+        setActivePinia(createPinia())
+        const recovered = useSettingsStore()
+        await recovered.load()
+        assert.deepEqual(recovered.data.bookmarks, recoveredBookmarks)
+        assert.deepEqual(JSON.parse(writtenSettings).bookmarks, recoveredBookmarks)
+      }
+    } finally {
+      console.warn = originalWarn
+    }
   } finally {
     await server.close()
   }

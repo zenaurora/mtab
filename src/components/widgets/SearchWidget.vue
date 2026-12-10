@@ -44,7 +44,7 @@ function onKeydown(e: KeyboardEvent) {
 
 <template>
   <div class="search-widget">
-    <div class="search-bar glass-panel">
+    <div class="search-bar">
       <button
         ref="engineBtnRef"
         class="engine-btn"
@@ -106,11 +106,12 @@ function onKeydown(e: KeyboardEvent) {
   min-height: 54px;
   position: relative;
   overflow: visible;
+  border: 1px solid var(--border);
   border-radius: 19px;
   background: color-mix(in srgb, var(--bg-secondary) 92%, transparent);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  box-shadow: 0 18px 54px rgba(2, 4, 7, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.search-bar:focus-within {
+  border-color: var(--border-focus);
 }
 .engine-btn {
   display: flex;

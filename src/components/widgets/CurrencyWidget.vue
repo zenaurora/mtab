@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useSettingsStore } from '../../stores/settings'
 import type { CurrencyCode } from '../../types'
 import {
   SUPPORTED_CURRENCIES,
   currencyDefinition,
   fetchExchangeRate,
+  getCachedExchangeRate,
   formatConvertedAmount,
   parseAmount,
   type ExchangeRateSnapshot,
@@ -27,7 +28,9 @@ const quoteDefinition = computed(() => currencyDefinition(quoteCurrency.value))
 
 const statusText = computed(() => {
   if (isLoading.value && !snapshot.value) return '更新中'
-  if (errorMessage.value) return '暂时离线'
+  if (errorMessage.value) return snapshot.value
+    ? `离线 · ${snapshot.value.date.slice(5).replace('-', '.')}`
+    : '暂时离线'
   if (!snapshot.value) return '待更新'
   return snapshot.value.date.slice(5).replace('-', '.')
 })
@@ -62,8 +65,17 @@ async function loadRate(force = false) {
   const id = ++requestId
   isLoading.value = true
   errorMessage.value = ''
+  const base = baseCurrency.value
+  const quote = quoteCurrency.value
   try {
-    const result = await fetchExchangeRate(baseCurrency.value, quoteCurrency.value, fetch, force)
+    const cached = await getCachedExchangeRate(base, quote)
+    if (id !== requestId) return
+    if (cached) {
+      snapshot.value = cached
+      if (store.data.currencyConverter.inputSide === 'base') syncFromBase()
+      else syncFromQuote()
+    }
+    const result = await fetchExchangeRate(base, quote, fetch, force)
     if (id !== requestId) return
     snapshot.value = result
     if (store.data.currencyConverter.inputSide === 'base') syncFromBase()
@@ -100,6 +112,7 @@ watch([baseCurrency, quoteCurrency], () => {
 })
 
 onMounted(() => void loadRate())
+onUnmounted(() => { requestId++ })
 </script>
 
 <template>

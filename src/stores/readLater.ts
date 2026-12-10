@@ -1,131 +1,155 @@
 import { defineStore } from 'pinia'
-import { computed } from 'vue'
-import { useStorage } from '../composables/useStorage'
-import { READ_LATER_LIMIT, READ_LATER_STORAGE_KEY } from '../readLater/model'
+import { computed, ref } from 'vue'
+import { loadStorageValue } from '../composables/useStorage'
+import {
+  applyReadLaterChange,
+  decodeReadLaterItems,
+  importReadLaterItems,
+  READ_LATER_STORAGE_KEY,
+  type ReadLaterChange,
+  type ReadLaterFailure,
+} from '../readLater/model'
 import type { OpenTabCandidate, ReadLaterItem } from '../types'
 
 type ReadLaterResponse = {
   ok: boolean
   tabs?: OpenTabCandidate[]
-  item?: ReadLaterItem
   items?: ReadLaterItem[]
-  reason?: 'no-page' | 'unavailable'
+  added?: number
+  skipped?: number
+  reason?: 'no-page' | ReadLaterFailure
 }
-
-function decodeItems(value: unknown): ReadLaterItem[] | undefined {
-  if (!Array.isArray(value)) return undefined
-  const items: ReadLaterItem[] = []
-  for (const entry of value) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined
-    const item = entry as Record<string, unknown>
-    if (
-      typeof item.id !== 'string' ||
-      typeof item.title !== 'string' ||
-      typeof item.url !== 'string' ||
-      typeof item.savedAt !== 'string' ||
-      (item.iconUrl !== undefined && typeof item.iconUrl !== 'string')
-    ) {
-      return undefined
-    }
-    try {
-      const protocol = new URL(item.url).protocol
-      if (protocol !== 'http:' && protocol !== 'https:') return undefined
-    } catch {
-      return undefined
-    }
-    items.push({
-      id: item.id,
-      title: item.title,
-      url: item.url,
-      savedAt: item.savedAt,
-      ...(item.iconUrl ? { iconUrl: item.iconUrl } : {}),
-    })
-  }
-  return items.slice(0, READ_LATER_LIMIT)
-}
+type ChangeResponse = { ok: true; item: ReadLaterItem } | { ok: false; reason: ReadLaterFailure }
 
 export const useReadLaterStore = defineStore('readLater', () => {
-  const { data, ready, load: loadStored, save } = useStorage<ReadLaterItem[]>(
-    READ_LATER_STORAGE_KEY,
-    [],
-    decodeItems,
-    { autoSave: typeof chrome === 'undefined' || typeof chrome.runtime?.sendMessage !== 'function' },
-  )
+  const data = ref<ReadLaterItem[]>([])
+  const ready = ref(false)
+  const loadError = ref(false)
+  const inExtension = typeof chrome !== 'undefined' && Boolean(chrome.storage?.local || chrome.runtime?.sendMessage)
   let listening = false
+  let storageRevision = 0
+  let loading: Promise<void> | undefined
+  let localMutationTail: Promise<void> = Promise.resolve()
 
-  const items = computed(() =>
-    [...data.value].sort((a, b) => b.savedAt.localeCompare(a.savedAt)),
-  )
+  const items = computed(() => [...data.value].sort((a, b) => Date.parse(b.savedAt) - Date.parse(a.savedAt)))
+  const categories = computed(() => [...new Set(items.value.flatMap((item) => item.category ? [item.category] : []))]
+    .sort((a, b) => a.localeCompare(b, 'zh-CN')))
 
-  async function load() {
-    await loadStored()
-    if (
-      !listening &&
-      typeof chrome !== 'undefined' &&
-      chrome.storage?.onChanged
-    ) {
+  function load(): Promise<void> {
+    if (loading) return loading
+    if (ready.value && !loadError.value) return Promise.resolve()
+
+    if (!listening && inExtension && chrome.storage?.onChanged) {
       listening = true
       chrome.storage.onChanged.addListener((changes, areaName) => {
-        if (areaName !== 'local') return
-        const next = changes[READ_LATER_STORAGE_KEY]?.newValue
-        if (next === undefined) return
-        const decoded = decodeItems(next)
+        const change = changes[READ_LATER_STORAGE_KEY]
+        if (areaName !== 'local' || !change) return
+        storageRevision += 1
+        const decoded = change.newValue === undefined ? [] : decodeReadLaterItems(change.newValue)
+        loadError.value = decoded === undefined
         if (decoded) data.value = decoded
       })
     }
+
+    const revision = storageRevision
+    loading = exportItems().then((loaded) => {
+      if (revision !== storageRevision) return
+      data.value = loaded
+      loadError.value = false
+    }).catch(() => {
+      if (revision === storageRevision) loadError.value = true
+    }).finally(() => {
+      ready.value = true
+      loading = undefined
+    })
+    return loading
   }
 
-  async function sendMessage(message: object): Promise<ReadLaterResponse> {
+  async function sendMessage<T>(message: object): Promise<T | { ok: false; reason: 'unavailable' }> {
     if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
       return { ok: false, reason: 'unavailable' }
     }
     try {
-      return await chrome.runtime.sendMessage(message) as ReadLaterResponse
+      const response = await chrome.runtime.sendMessage(message) as T | undefined
+      return response ?? { ok: false, reason: 'unavailable' }
     } catch {
       return { ok: false, reason: 'unavailable' }
     }
   }
 
-  async function listOpenTabs(): Promise<ReadLaterResponse> {
+  function listOpenTabs(): Promise<ReadLaterResponse> {
     return sendMessage({ type: 'read-later:list-tabs' })
   }
 
-  async function captureTabs(tabIds: number[]): Promise<ReadLaterResponse> {
-    if (tabIds.length === 0) return { ok: false, reason: 'no-page' }
-    const response = await sendMessage({ type: 'read-later:add-tabs', tabIds })
-    return response
+  function captureTabs(tabIds: number[], category = ''): Promise<ReadLaterResponse> {
+    if (tabIds.length === 0) return Promise.resolve({ ok: false, reason: 'no-page' })
+    return sendMessage({ type: 'read-later:add-tabs', tabIds, category })
   }
 
-  async function remove(id: string): Promise<ReadLaterItem | undefined> {
-    if (typeof chrome !== 'undefined' && typeof chrome.runtime?.sendMessage === 'function') {
-      const response = await sendMessage({ type: 'read-later:remove', id })
-      return response.ok ? response.item : undefined
-    }
-    const index = data.value.findIndex((item) => item.id === id)
-    if (index === -1) return undefined
-    const [removed] = data.value.splice(index, 1)
-    await save()
-    return removed
+  function queueLocalMutation<T>(mutate: () => Promise<T>): Promise<T> {
+    const result = localMutationTail.then(mutate)
+    localMutationTail = result.then(() => undefined, () => undefined)
+    return result
   }
 
-  async function restore(item: ReadLaterItem): Promise<boolean> {
-    if (typeof chrome !== 'undefined' && typeof chrome.runtime?.sendMessage === 'function') {
-      const response = await sendMessage({ type: 'read-later:restore', item })
-      return response.ok
+  function writeLocalItems(items: ReadLaterItem[]) {
+    localStorage.setItem(READ_LATER_STORAGE_KEY, JSON.stringify(items))
+    storageRevision += 1
+    data.value = items
+    loadError.value = false
+  }
+
+  async function changeItem(change: ReadLaterChange): Promise<ChangeResponse> {
+    if (inExtension) return sendMessage<ChangeResponse>({ type: 'read-later:change', change })
+    try {
+      return await queueLocalMutation(async () => {
+        const items = await exportItems()
+        const result = applyReadLaterChange(items, change)
+        if (!result.ok) return result
+        if (result.items !== items) writeLocalItems(result.items)
+        return { ok: true, item: result.item }
+      })
+    } catch {
+      return { ok: false, reason: 'unavailable' }
     }
-    data.value = [item, ...data.value.filter((entry) => entry.url !== item.url)]
-      .slice(0, READ_LATER_LIMIT)
-    await save()
-    return true
+  }
+
+  async function exportItems(): Promise<ReadLaterItem[]> {
+    // Read storage even when the widget is hidden or has not mounted yet.
+    const stored = await loadStorageValue(READ_LATER_STORAGE_KEY)
+    if (stored === undefined) return []
+    const decoded = decodeReadLaterItems(stored)
+    if (!decoded) throw new Error('Cannot read an invalid Read Later list.')
+    return decoded
+  }
+
+  async function importItems(value: unknown): Promise<{ added: number; skipped: number }> {
+    const incoming = decodeReadLaterItems(value)
+    if (!incoming) throw new Error('Invalid Read Later list in backup.')
+    if (inExtension) {
+      const response = await sendMessage<ReadLaterResponse>({ type: 'read-later:import', items: incoming })
+      if (!response.ok || response.added === undefined || response.skipped === undefined) {
+        throw new Error('Read Later could not be saved. Please try importing again.')
+      }
+      return { added: response.added, skipped: response.skipped }
+    }
+    return queueLocalMutation(async () => {
+      const result = importReadLaterItems(incoming, await exportItems())
+      if (result.added) writeLocalItems(result.items)
+      return { added: result.added, skipped: result.skipped }
+    })
   }
 
   return {
     items,
+    categories,
     ready,
+    loadError,
     load,
     listOpenTabs,
     captureTabs,
-    remove,
-    restore,
+    changeItem,
+    exportItems,
+    importItems,
   }
 })

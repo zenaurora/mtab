@@ -93,25 +93,12 @@ function isGridAreaOccupied(
   gridY: number,
   gridW: number,
   gridH: number,
+  includeMovable = true,
 ): boolean {
   for (let dx = 0; dx < gridW; dx++) {
     for (let dy = 0; dy < gridH; dy++) {
-      if (isGridCellOccupied(snapshot, gridX + dx, gridY + dy)) return true
-    }
-  }
-  return false
-}
-
-function isGridAreaBlocked(
-  snapshot: GridSnapshot,
-  gridX: number,
-  gridY: number,
-  gridW: number,
-  gridH: number,
-): boolean {
-  for (let dx = 0; dx < gridW; dx++) {
-    for (let dy = 0; dy < gridH; dy++) {
-      if (snapshot.blocked.has(cellKey(gridX + dx, gridY + dy))) return true
+      const key = cellKey(gridX + dx, gridY + dy)
+      if (snapshot.blocked.has(key) || (includeMovable && snapshot.movable.has(key))) return true
     }
   }
   return false
@@ -119,7 +106,6 @@ function isGridAreaBlocked(
 
 function clampGridPosition(
   position: GridPosition,
-  _size: GridSize,
   bounds: GridBounds,
 ): GridPosition {
   return {
@@ -133,56 +119,27 @@ export function findNearestFreePosition(
   preferred: GridPosition,
   size: GridSize,
   bounds: GridBounds,
+  includeMovable = true,
 ): GridPosition {
-  const start = clampGridPosition(preferred, size, bounds)
-  if (!isGridAreaOccupied(snapshot, start.gridX, start.gridY, size.gridW, size.gridH)) {
-    return start
-  }
+  const start = clampGridPosition(preferred, bounds)
+  const occupied = (x: number, y: number) => isGridAreaOccupied(snapshot, x, y, size.gridW, size.gridH, includeMovable)
+  if (!occupied(start.gridX, start.gridY)) return start
 
-  const maxRadius = Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) + 1
+  const maxRadius = Math.max(
+    start.gridX - bounds.minX, bounds.maxX - start.gridX,
+    start.gridY - bounds.minY, bounds.maxY - start.gridY,
+  )
   for (let radius = 1; radius <= maxRadius; radius++) {
-    for (let dy = -radius; dy <= radius; dy++) {
-      for (let dx = -radius; dx <= radius; dx++) {
-        if (Math.abs(dx) !== radius && Math.abs(dy) !== radius) continue
-        const gridX = start.gridX + dx
-        const gridY = start.gridY + dy
-        if (gridX < bounds.minX || gridX > bounds.maxX || gridY < bounds.minY || gridY > bounds.maxY) {
-          continue
-        }
-        if (!isGridAreaOccupied(snapshot, gridX, gridY, size.gridW, size.gridH)) {
-          return { gridX, gridY }
-        }
-      }
-    }
-  }
-
-  return start
-}
-
-function findNearestUnblockedPosition(
-  snapshot: GridSnapshot,
-  preferred: GridPosition,
-  size: GridSize,
-  bounds: GridBounds,
-): GridPosition {
-  const start = clampGridPosition(preferred, size, bounds)
-  if (!isGridAreaBlocked(snapshot, start.gridX, start.gridY, size.gridW, size.gridH)) {
-    return start
-  }
-
-  const maxRadius = Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) + 1
-  for (let radius = 1; radius <= maxRadius; radius++) {
-    for (let dy = -radius; dy <= radius; dy++) {
-      for (let dx = -radius; dx <= radius; dx++) {
-        if (Math.abs(dx) !== radius && Math.abs(dy) !== radius) continue
-        const gridX = start.gridX + dx
-        const gridY = start.gridY + dy
-        if (gridX < bounds.minX || gridX > bounds.maxX || gridY < bounds.minY || gridY > bounds.maxY) {
-          continue
-        }
-        if (!isGridAreaBlocked(snapshot, gridX, gridY, size.gridW, size.gridH)) {
-          return { gridX, gridY }
-        }
+    const left = start.gridX - radius
+    const right = start.gridX + radius
+    const top = start.gridY - radius
+    const bottom = start.gridY + radius
+    for (let gridY = Math.max(top, bounds.minY); gridY <= Math.min(bottom, bounds.maxY); gridY++) {
+      const horizontalEdge = gridY === top || gridY === bottom
+      const step = horizontalEdge ? 1 : 2 * radius
+      const firstX = horizontalEdge ? Math.max(left, bounds.minX) : left
+      for (let gridX = firstX; gridX <= Math.min(right, bounds.maxX); gridX += step) {
+        if (gridX >= bounds.minX && !occupied(gridX, gridY)) return { gridX, gridY }
       }
     }
   }
@@ -197,19 +154,22 @@ export function planBlockerDrop(
   blockerBounds: GridBounds,
   movableBounds: GridBounds,
 ): BlockerDropPlan {
-  // Widgets may displace one-cell movable items, but never overlap fixed
-  // blockers such as the search bar or another widget.
-  const position = findNearestUnblockedPosition(baseSnapshot, target, size, blockerBounds)
-  const snapshot = cloneGridSnapshot(baseSnapshot)
+  // A widget may displace icons. Prefer a position clear of fixed blockers
+  // such as the search bar whenever the viewport has room.
+  const position = findNearestFreePosition(baseSnapshot, target, size, blockerBounds, false)
   const displaced = new Map<string, MovableGridItem>()
 
   for (let dx = 0; dx < size.gridW; dx++) {
     for (let dy = 0; dy < size.gridH; dy++) {
-      const occupant = snapshot.movable.get(cellKey(position.gridX + dx, position.gridY + dy))
+      const occupant = baseSnapshot.movable.get(cellKey(position.gridX + dx, position.gridY + dy))
       if (occupant) displaced.set(occupant.id, occupant)
     }
   }
 
+  const targetWasBlocked = position.gridX !== target.gridX || position.gridY !== target.gridY
+  if (!displaced.size) return { position, patches: [], occupied: targetWasBlocked }
+
+  const snapshot = cloneGridSnapshot(baseSnapshot)
   for (const item of displaced.values()) {
     snapshot.movable.delete(cellKey(item.gridX, item.gridY))
   }
@@ -228,8 +188,7 @@ export function planBlockerDrop(
     patches.push(patch)
   }
 
-  const targetWasBlocked = position.gridX !== target.gridX || position.gridY !== target.gridY
-  return { position, patches, occupied: targetWasBlocked || displaced.size > 0 }
+  return { position, patches, occupied: true }
 }
 
 export function findFirstFreePosition(
@@ -255,22 +214,22 @@ export function planMovableDrop(
   baseSnapshot: GridSnapshot,
   bounds: GridBounds,
 ): DropPlan {
-  const drop = clampGridPosition(target, { gridW: 1, gridH: 1 }, bounds)
-  const snapshot = cloneGridSnapshot(baseSnapshot)
-  const occupant = snapshot.movable.get(cellKey(drop.gridX, drop.gridY))
-  const blocked = snapshot.blocked.has(cellKey(drop.gridX, drop.gridY))
+  const drop = clampGridPosition(target, bounds)
+  const key = cellKey(drop.gridX, drop.gridY)
+  const occupant = baseSnapshot.movable.get(key)
+  const blocked = baseSnapshot.blocked.has(key)
   const occupied = Boolean(occupant || blocked)
 
   if (occupant) {
     const patches: GridPositionPatch[] = []
-    planCascadeShift(snapshot, drop, origin, patches, bounds)
+    planCascadeShift(cloneGridSnapshot(baseSnapshot), drop, origin, patches, bounds)
     patches.push({ id, ...drop })
     return { patches, occupied }
   }
 
   if (blocked) {
     const position = findNearestFreePosition(
-      snapshot,
+      baseSnapshot,
       drop,
       { gridW: 1, gridH: 1 },
       bounds,
@@ -295,10 +254,7 @@ export function resolveGridPatches(
   const result: GridPositionPatch[] = []
 
   for (const patch of patches) {
-    const clamped = clampGridPosition(patch, { gridW: 1, gridH: 1 }, bounds)
-    const position = isGridCellOccupied(snapshot, clamped.gridX, clamped.gridY)
-      ? findNearestFreePosition(snapshot, clamped, { gridW: 1, gridH: 1 }, bounds)
-      : clamped
+    const position = findNearestFreePosition(snapshot, patch, { gridW: 1, gridH: 1 }, bounds)
     const resolved = { id: patch.id, ...position }
     occupyMovable(snapshot, resolved)
     result.push(resolved)

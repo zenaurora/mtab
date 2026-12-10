@@ -59,8 +59,14 @@ export function calculateIconAreaLayout(input: IconAreaLayoutInput): IconAreaLay
   )
   const viewportBounds = gridBoundsWithin(baseFrame, input.grid)
   const requestedGridBounds = gridBoundsWithin(requestedFrame, input.grid)
+  const firstColumn = Math.min(viewportBounds.minX, requestedGridBounds.minX)
+  const capacity = columnCapacityPrefix(
+    { ...viewportBounds, minX: firstColumn, maxX: Math.max(viewportBounds.maxX, requestedGridBounds.maxX) },
+    input.blockers,
+  )
+  const available = (left: number, right: number) => capacity[right - firstColumn + 1] - capacity[left - firstColumn]
 
-  if (countAvailableCells(requestedGridBounds, input.blockers) >= input.requiredCells) {
+  if (available(requestedGridBounds.minX, requestedGridBounds.maxX) >= input.requiredCells) {
     return {
       requestedFrame,
       frame: requestedFrame,
@@ -79,29 +85,27 @@ export function calculateIconAreaLayout(input: IconAreaLayoutInput): IconAreaLay
     imbalance: number
   } | null = null
 
-  for (let minX = requestedGridBounds.minX; minX >= viewportBounds.minX; minX--) {
-    for (let maxX = requestedGridBounds.maxX; maxX <= viewportBounds.maxX; maxX++) {
-      const candidate = { ...viewportBounds, minX, maxX }
-      if (countAvailableCells(candidate, input.blockers) < input.requiredCells) continue
-      const leftExpansion = requestedGridBounds.minX - minX
-      const rightExpansion = maxX - requestedGridBounds.maxX
-      const expansion = leftExpansion + rightExpansion
-      const preferenceCost =
-        leftExpansion / Math.max(1, requestedLeftColumns) +
-        rightExpansion / Math.max(1, requestedRightColumns)
-      const imbalance = Math.abs(leftExpansion - rightExpansion)
-      if (
-        !best ||
-        expansion < best.expansion ||
-        (expansion === best.expansion && preferenceCost < best.preferenceCost) ||
-        (
-          expansion === best.expansion &&
-          preferenceCost === best.preferenceCost &&
-          imbalance < best.imbalance
-        )
-      ) {
-        best = { bounds: candidate, expansion, preferenceCost, imbalance }
-      }
+  // A wider right edge cannot win for the same left edge. As the left edge
+  // expands, the smallest feasible right edge can only stay put or move left.
+  let maxX = viewportBounds.maxX
+  for (let minX = requestedGridBounds.minX; minX >= viewportBounds.minX && maxX >= requestedGridBounds.maxX; minX--) {
+    if (available(minX, maxX) < input.requiredCells) continue
+    while (maxX > requestedGridBounds.maxX && available(minX, maxX - 1) >= input.requiredCells) maxX--
+
+    const leftExpansion = requestedGridBounds.minX - minX
+    const rightExpansion = maxX - requestedGridBounds.maxX
+    const expansion = leftExpansion + rightExpansion
+    const preferenceCost =
+      leftExpansion / Math.max(1, requestedLeftColumns) +
+      rightExpansion / Math.max(1, requestedRightColumns)
+    const imbalance = Math.abs(leftExpansion - rightExpansion)
+    if (
+      !best ||
+      expansion < best.expansion ||
+      (expansion === best.expansion && preferenceCost < best.preferenceCost) ||
+      (expansion === best.expansion && preferenceCost === best.preferenceCost && imbalance < best.imbalance)
+    ) {
+      best = { bounds: { ...viewportBounds, minX, maxX }, expansion, preferenceCost, imbalance }
     }
   }
 
@@ -158,20 +162,28 @@ function gridBoundsWithin(
   return { minX, minY, maxX, maxY }
 }
 
-function countAvailableCells(bounds: GridBounds, blockers: GridRect[]): number {
-  let count = 0
-  for (let gridY = bounds.minY; gridY <= bounds.maxY; gridY++) {
-    for (let gridX = bounds.minX; gridX <= bounds.maxX; gridX++) {
-      const blocked = blockers.some((rect) =>
-        gridX >= rect.gridX &&
-        gridX < rect.gridX + rect.gridW &&
-        gridY >= rect.gridY &&
-        gridY < rect.gridY + rect.gridH,
-      )
-      if (!blocked) count++
+function columnCapacityPrefix(bounds: GridBounds, blockers: GridRect[]): number[] {
+  const end = bounds.maxY + 1
+  const height = end - bounds.minY
+  const sorted = [...blockers].sort((a, b) => a.gridY - b.gridY)
+  const prefix = [0]
+  let total = 0
+  for (let x = bounds.minX; x <= bounds.maxX; x++) {
+    let blocked = 0
+    let coveredUntil = bounds.minY
+    for (const rect of sorted) {
+      if (rect.gridY >= end) break
+      if (x < rect.gridX || x >= rect.gridX + rect.gridW) continue
+      const start = Math.max(coveredUntil, rect.gridY)
+      const stop = Math.min(end, rect.gridY + rect.gridH)
+      if (stop <= start) continue
+      blocked += stop - start
+      coveredUntil = stop
     }
+    total += height - blocked
+    prefix.push(total)
   }
-  return count
+  return prefix
 }
 
 function frameContainingGrid(

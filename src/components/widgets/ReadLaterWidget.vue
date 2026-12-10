@@ -1,90 +1,106 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useReadLaterRemoval } from '../../composables/useReadLaterRemoval'
 import { useReadLaterStore } from '../../stores/readLater'
 import type { ReadLaterItem } from '../../types'
 import { extractDomain } from '../../utils/url'
 import { navigateAfterSavingSettings } from '../../utils/navigation'
 import FaviconImage from '../FaviconImage.vue'
 import OpenTabsPicker from '../OpenTabsPicker.vue'
+import ReadLaterDialog from '../ReadLaterDialog.vue'
+import ReadLaterEditor from '../ReadLaterEditor.vue'
 
 const store = useReadLaterStore()
-const undoneItem = ref<ReadLaterItem | null>(null)
-const showPicker = ref(false)
-let undoTimer = 0
+const { removedItem, removing, removalMessage, removalError, recordRemoval, remove, undo } = useReadLaterRemoval()
+const modal = ref<'link' | 'tabs' | 'edit' | null>(null)
+const editing = ref<ReadLaterItem>()
+const modalBusy = ref(false)
+const filter = ref<string | null>(null)
+const notice = ref('')
 
+const pages = computed(() => filter.value === null
+  ? store.items
+  : store.items.filter((item) => (item.category ?? '') === filter.value))
+const modalTitle = computed(() => modal.value === 'tabs' ? '从标签页添加' : modal.value === 'edit' ? '编辑续看' : '添加链接')
 
-function relativeTime(iso: string): string {
-  const elapsed = Math.max(0, Date.now() - new Date(iso).getTime())
-  const minutes = Math.floor(elapsed / 60_000)
-  if (minutes < 1) return '刚刚'
-  if (minutes < 60) return `${minutes} 分钟前`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours} 小时前`
-  const days = Math.floor(hours / 24)
-  return days < 30 ? `${days} 天前` : `${Math.floor(days / 30)} 个月前`
+watch(() => store.categories, (categories) => {
+  if (filter.value && !categories.includes(filter.value)) filter.value = null
+})
+
+function openEditor(item?: ReadLaterItem) {
+  editing.value = item
+  modal.value = item ? 'edit' : 'link'
 }
 
-function closePickerAfterFeedback() {
-  window.setTimeout(() => { showPicker.value = false }, 1050)
+function closeModal() {
+  modal.value = null
+  modalBusy.value = false
 }
 
-function continueReading(item: ReadLaterItem) {
-  void navigateAfterSavingSettings(item.url)
+function linkSaved(item: ReadLaterItem) {
+  notice.value = modal.value === 'edit' ? '已保存修改' : '已加入续看'
+  if (filter.value !== null) filter.value = item.category ?? ''
+  closeModal()
 }
 
-async function markDone(item: ReadLaterItem) {
-  const removed = await store.remove(item.id)
-  if (!removed) return
-  undoneItem.value = removed
-  window.clearTimeout(undoTimer)
-  undoTimer = window.setTimeout(() => { undoneItem.value = null }, 5000)
+function tabsSaved(count: number) {
+  notice.value = `已收下 ${count} 页`
+  closeModal()
 }
 
-async function undoDone() {
-  if (!undoneItem.value) return
-  if (!await store.restore(undoneItem.value)) return
-  undoneItem.value = null
-  window.clearTimeout(undoTimer)
+function itemRemoved(item: ReadLaterItem) {
+  notice.value = ''
+  recordRemoval(item)
+  closeModal()
+}
+
+function markDone(item: ReadLaterItem) {
+  notice.value = ''
+  void remove(item.id, '已看完并移除')
 }
 
 onMounted(() => void store.load())
-onBeforeUnmount(() => {
-  window.clearTimeout(undoTimer)
-})
 </script>
 
 <template>
-  <section class="read-later-widget" aria-label="续看列表">
+  <section class="read-later-widget" data-ui aria-label="续看列表">
     <header class="read-later-header">
-      <div class="title-lockup">
-        <span class="page-mark" aria-hidden="true">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-            <path d="M6 3h9l3 3v15l-6-3-6 3V3Z" />
-            <path d="M15 3v4h4" />
-          </svg>
-        </span>
-        <div>
-          <h3>续看</h3>
-          <p>{{ store.items.length ? `${store.items.length} 个未读完` : '临时放下，不会忘掉' }}</p>
-        </div>
-      </div>
-      <button
-        class="capture-button"
-        type="button"
-        title="从这个窗口打开的标签页中选择"
-        @click="showPicker = true"
-      >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M12 5v14M5 12h14" />
+      <h3>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <path d="M6 4h12v16l-6-4-6 4V4Z" stroke-linejoin="round" />
         </svg>
-        <span>从标签页添加</span>
-      </button>
+        续看
+        <span v-if="store.items.length" class="page-count">{{ pages.length }} 页</span>
+      </h3>
+      <div class="header-actions">
+        <button type="button" class="tabs-button" title="从标签页添加" :disabled="!store.ready" @click="modal = 'tabs'">
+          标签页
+        </button>
+        <button type="button" class="primary add-button" :disabled="!store.ready || store.loadError" @click="openEditor()">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+          <span>链接</span>
+        </button>
+      </div>
     </header>
 
-    <div v-if="store.items.length" class="reading-list">
-      <article v-for="(item, index) in store.items" :key="item.id" class="reading-item">
-        <span class="reading-line" :class="{ newest: index === 0 }" aria-hidden="true"></span>
-        <button class="page-button" type="button" :title="item.url" @click="continueReading(item)">
+    <div v-if="store.categories.length" class="filters">
+      <select v-model="filter" aria-label="按分类筛选">
+        <option :value="null">全部分类</option>
+        <option value="">未分类</option>
+        <option v-for="category in store.categories" :key="category" :value="category">{{ category }}</option>
+      </select>
+    </div>
+
+    <div v-if="store.loadError" class="empty-state" role="alert">
+      <span>无法读取续看列表</span>
+      <button type="button" @click="store.load()">重试</button>
+    </div>
+    <div v-else-if="!store.ready" class="empty-state" role="status">正在读取续看…</div>
+    <ul v-else-if="pages.length" class="reading-list">
+      <li v-for="item in pages" :key="item.id" class="reading-item">
+        <button class="page-button" type="button" :title="item.url" @click="navigateAfterSavingSettings(item.url)">
           <span class="favicon-wrap">
             <FaviconImage :bookmark="item" :alt="''" image-class="favicon">
               <template #fallback>
@@ -94,244 +110,134 @@ onBeforeUnmount(() => {
           </span>
           <span class="page-copy">
             <strong>{{ item.title || extractDomain(item.url) }}</strong>
-            <span>{{ extractDomain(item.url) }} · {{ relativeTime(item.savedAt) }}</span>
+            <span><template v-if="item.category">{{ item.category }} · </template>{{ extractDomain(item.url) }}</span>
           </span>
         </button>
-        <button class="done-button" type="button" title="标记为已看完" @click="markDone(item)">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-            <path d="m5 12 4 4L19 6" />
+        <button class="row-action" type="button" title="编辑标题、链接或分类" :aria-label="`编辑 ${item.title}`" @click="openEditor(item)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <path d="m14 6 4 4M4 20l4.5-1 11-11a2.8 2.8 0 0 0-4-4l-11 11L4 20Z" stroke-linejoin="round" />
           </svg>
         </button>
-      </article>
-    </div>
-
+        <button class="row-action" type="button" title="看完并移除" :aria-label="`看完并移除 ${item.title}`"
+          :disabled="removing" @click="markDone(item)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="m5 12 4 4L19 6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </li>
+    </ul>
     <div v-else class="empty-state">
-      <div class="empty-lines" aria-hidden="true"><i></i><i></i><i></i></div>
-      <p>点击浏览器里的 mtab 图标，<br />选择一个或多个未读完的页面。</p>
+      {{ filter === null ? '把想继续看的网页放在这里。' : '这个分类暂无页面。' }}
     </div>
 
-    <Transition name="status">
-      <button v-if="undoneItem" class="status-toast undo" type="button" @click="undoDone">
-        已标记看完 <span>撤销</span>
-      </button>
-    </Transition>
+    <footer v-if="notice || removalMessage" class="feedback">
+      <span :class="{ error: !notice && removalError }" role="status">{{ notice || removalMessage }}</span>
+      <button v-if="!notice && removedItem" type="button" :disabled="removing" @click="undo">撤销</button>
+      <button v-else type="button" aria-label="关闭提示" @click="notice = ''; removalMessage = ''">关闭</button>
+    </footer>
   </section>
 
-  <Teleport to="body">
-    <div v-if="showPicker" class="picker-backdrop" @pointerdown.self="showPicker = false">
-      <OpenTabsPicker surface="modal" @close="showPicker = false" @saved="closePickerAfterFeedback" />
-    </div>
-  </Teleport>
+  <ReadLaterDialog v-if="modal" :label="modalTitle" :busy="modalBusy" @close="closeModal">
+    <OpenTabsPicker
+      v-if="modal === 'tabs'"
+      :initial-category="filter ?? ''"
+      @close="closeModal"
+      @saved="tabsSaved"
+      @busy="modalBusy = $event"
+    />
+    <ReadLaterEditor
+      v-else
+      :item="editing"
+      :category="modal === 'link' ? filter ?? '' : undefined"
+      @close="closeModal"
+      @saved="linkSaved"
+      @removed="itemRemoved"
+      @busy="modalBusy = $event"
+    />
+  </ReadLaterDialog>
 </template>
 
 <style scoped>
 .read-later-widget {
-  --reading-accent: color-mix(in srgb, var(--accent) 78%, #f28b48);
-  position: relative;
+  --read-later-danger: #f19a8e;
   width: 100%;
   height: 100%;
   display: flex;
   flex-direction: column;
-  padding: 14px 13px 12px;
-  overflow: hidden;
+  gap: 6px;
+  padding: 10px 11px 8px;
   border: 1px solid var(--border);
-  border-radius: 20px;
-  background: color-mix(in srgb, var(--bg-secondary) 97%, transparent);
-  backdrop-filter: blur(24px) saturate(1.08);
-  -webkit-backdrop-filter: blur(24px) saturate(1.08);
-  box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.055);
-  user-select: none;
+  border-radius: 16px;
+  color: var(--text-primary);
+  color-scheme: dark;
+  background: color-mix(in srgb, var(--bg-secondary), var(--wallpaper-background));
 }
 
-.read-later-widget::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 17px;
-  bottom: 17px;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--reading-accent);
-  opacity: 0.8;
-}
+:global(.light) .read-later-widget { --read-later-danger: #a1342c; color-scheme: light; }
 
-.read-later-header,
-.title-lockup,
-.capture-button,
-.reading-item,
-.page-button {
+.read-later-header, .header-actions, h3, .reading-item, .page-button, .add-button, .feedback {
   display: flex;
   align-items: center;
 }
 
-.read-later-header {
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 9px;
+.read-later-header { justify-content: space-between; gap: 6px; }
+h3 { gap: 4px; margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; }
+h3 svg { flex: none; color: var(--text-secondary); }
+.page-count { margin-left: 3px; color: var(--text-secondary); font-size: 11px; font-weight: 450; font-variant-numeric: tabular-nums; }
+.header-actions { gap: 4px; flex: none; }
+.header-actions button { min-height: 30px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
+.tabs-button { background: transparent; }
+.add-button { justify-content: center; gap: 2px; font-weight: 650; }
+
+.filters { min-width: 0; }
+.filters select {
+  max-width: 100%;
+  min-height: 28px;
+  padding: 3px 5px;
+  border: 0;
+  font-size: 11px;
+  cursor: pointer;
 }
 
-.title-lockup { gap: 8px; min-width: 0; }
-.title-lockup h3 { margin: 0; font-size: 13px; font-weight: 680; letter-spacing: 0.04em; }
-.title-lockup p { margin: 2px 0 0; color: var(--text-secondary); font-size: 9.5px; }
-
-.page-mark {
-  width: 28px;
-  height: 28px;
-  display: grid;
-  place-items: center;
-  flex: 0 0 auto;
-  color: var(--reading-accent);
-  border: 1px solid color-mix(in srgb, var(--reading-accent) 38%, var(--border));
-  border-radius: 9px 9px 9px 3px;
-  background: color-mix(in srgb, var(--reading-accent) 10%, transparent);
-}
-
-.capture-button {
-  gap: 4px;
-  flex: 0 0 auto;
-  height: 28px;
-  padding: 0 8px;
-  border: 1px solid color-mix(in srgb, var(--reading-accent) 28%, var(--border));
-  color: var(--text-primary);
-  background: color-mix(in srgb, var(--reading-accent) 8%, transparent);
-  font-size: 10px;
-}
-
-.capture-button:hover { color: var(--reading-accent); border-color: var(--reading-accent); }
-
-.reading-list {
-  min-height: 0;
-  flex: 1;
-  overflow-y: auto;
-  padding-right: 2px;
-}
-
-.reading-item {
-  position: relative;
-  min-height: 45px;
-  border-top: 1px solid var(--border);
-}
-
-.reading-line {
-  width: 5px;
-  height: 5px;
-  margin: 0 8px 0 3px;
-  flex: 0 0 auto;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--text-secondary) 40%, transparent);
-}
-
-.reading-line.newest {
-  background: var(--reading-accent);
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--reading-accent) 12%, transparent);
-}
-
+.reading-list { flex: 1; min-height: 0; overflow-y: auto; list-style: none; }
+.reading-item { min-height: 41px; gap: 2px; padding: 0 2px; border-top: 1px solid var(--border); }
 .page-button {
-  min-width: 0;
   flex: 1;
-  gap: 8px;
-  padding: 5px 2px;
+  min-width: 0;
+  min-height: 38px;
+  gap: 7px;
+  padding: 4px;
   text-align: left;
   background: transparent;
 }
-
-.page-button:hover { background: transparent; }
-.page-button:hover strong { color: var(--reading-accent); }
-
-.favicon-wrap,
-.favicon,
-.favicon-fallback {
-  width: 24px;
-  height: 24px;
-  flex: 0 0 auto;
-  border-radius: 7px;
-}
-
-.favicon { object-fit: cover; }
-.favicon-fallback {
-  display: grid;
-  place-items: center;
-  background: var(--bg-glass-hover);
-  color: var(--text-secondary);
-  font-size: 10px;
-  font-weight: 700;
-}
-
+.page-button:hover, .row-action:hover { background: var(--bg-glass-hover); }
+.favicon-wrap, .favicon-fallback, :deep(.favicon) { width: 18px; height: 18px; flex: none; }
+:deep(.favicon) { display: block; object-fit: contain; }
+.favicon-fallback { display: grid; place-items: center; color: var(--text-secondary); font-size: 11px; }
 .page-copy { min-width: 0; display: grid; gap: 2px; }
-.page-copy strong,
-.page-copy span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.page-copy strong { color: var(--text-primary); font-size: 11px; font-weight: 570; transition: color var(--transition); }
-.page-copy span { color: var(--text-secondary); font-size: 9px; }
+.page-copy strong, .page-copy span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.page-copy strong { color: var(--text-primary); font-size: 12px; font-weight: 600; }
+.page-copy span { color: var(--text-secondary); font-size: 11px; }
 
-.done-button {
-  width: 26px;
-  height: 26px;
+.row-action {
   display: grid;
+  flex: none;
+  width: 28px;
+  height: 30px;
   place-items: center;
-  flex: 0 0 auto;
   padding: 0;
-  opacity: 0;
   color: var(--text-secondary);
   background: transparent;
 }
+.row-action:hover { color: var(--text-primary); }
+.reading-item button:focus-visible { outline-offset: -2px; }
 
-.reading-item:hover .done-button,
-.done-button:focus-visible { opacity: 1; }
-.done-button:hover { color: #69b989; background: color-mix(in srgb, #69b989 12%, transparent); }
-
-.remaining { padding: 5px 10px; color: var(--text-secondary); font-size: 9px; text-align: center; }
-
-.empty-state {
-  min-height: 0;
-  flex: 1;
-  display: grid;
-  place-content: center;
-  justify-items: center;
-  gap: 9px;
-  color: var(--text-secondary);
-  text-align: center;
-  font-size: 10px;
-  line-height: 1.55;
-}
-
-.empty-lines { width: 72px; display: grid; gap: 5px; }
-.empty-lines i { height: 2px; border-radius: 2px; background: var(--border); }
-.empty-lines i:nth-child(2) { width: 78%; }
-.empty-lines i:nth-child(3) { width: 52%; }
-
-.status-toast {
-  position: absolute;
-  left: 50%;
-  bottom: 10px;
-  z-index: 2;
-  transform: translateX(-50%);
-  padding: 6px 10px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  color: var(--text-primary);
-  background: color-mix(in srgb, var(--bg-secondary) 98%, transparent);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
-  font-size: 10px;
-  white-space: nowrap;
-}
-
-.status-toast.undo span { margin-left: 7px; color: var(--reading-accent); }
-.status-enter-active, .status-leave-active { transition: opacity 0.16s, transform 0.16s; }
-.status-enter-from, .status-leave-to { opacity: 0; transform: translate(-50%, 5px); }
-
-.picker-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 120;
-  display: grid;
-  place-items: center;
-  padding: 14px;
-  background: rgba(3, 5, 8, 0.48);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .status-enter-active, .status-leave-active { transition: none; }
-}
+.empty-state { flex: 1; display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-secondary); }
+.empty-state button { font-size: 11px; }
+.feedback { flex: none; justify-content: space-between; gap: 5px; padding-top: 2px; font-size: 11px; }
+.feedback span { color: var(--text-secondary); }
+.feedback span.error { color: var(--read-later-danger); }
+.feedback button { padding: 4px 6px; background: transparent; font-size: 11px; font-weight: 650; }
+.feedback button:hover { background: var(--bg-glass-hover); }
+button:disabled { cursor: default; opacity: 0.5; transform: none; }
 </style>
